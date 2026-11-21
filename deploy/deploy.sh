@@ -16,6 +16,10 @@ kubectl -n yt-guard create configmap yt-guard-env \
   --from-literal=LOG_LEVEL="${LOG_LEVEL:-INFO}" \
   --from-literal=DISCOVERY_CIDR="${DISCOVERY_CIDR:-}" \
   --from-literal=DISCOVERY_INTERVAL="${DISCOVERY_INTERVAL:-60}" \
+  --from-literal=SIA_URL="${SIA_URL:-}" \
+  --from-literal=SIA_AGENT_ID="${SIA_AGENT_ID:-}" \
+  --from-literal=SIA_DEPLOYMENT_ID="${SIA_DEPLOYMENT_ID:-}" \
+  --from-literal=SIA_VERSION_ID="${SIA_VERSION_ID:-}" \
   --dry-run=client -o yaml | kubectl apply -f -
 kubectl -n yt-guard create configmap yt-guard-script --from-file=yt_guard.py --from-file=ui.html \
   --dry-run=client -o yaml | kubectl apply -f -

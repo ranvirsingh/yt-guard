@@ -49,6 +49,28 @@ and `LOG_LEVEL`. `DISCOVERY_CIDR` optionally overrides the discovery network and
 contain at most 256 addresses; `DISCOVERY_INTERVAL` controls retry throttling in seconds
 (default: `60`).
 
+## Sia classification
+
+Set `SIA_URL` to the HTTPS origin of your Sia instance. Set `SIA_AGENT_ID`,
+`SIA_DEPLOYMENT_ID`, and `SIA_VERSION_ID` from the same deployment.
+For a local run, set `SIA_API_TOKEN` to a token with `operator:decide` and
+`operator:read` scopes. For Kubernetes, store the token in the `token` key of
+the `yt-guard-sia` Secret in the `yt-guard` namespace.
+
+The agent must accept one object input named `video`. Its fields are
+`video_id`, `title`, and `channel`. The agent must return a JSON object with
+`verdict` (`allow`, `block`, or `review`) and a `reason` of 1 to 500 characters.
+
+YT Guard sends a video to Sia when the title and channel are available and
+the video passes local rules. It starts requests when blocking is active and
+the app is included. It waits up to 30 seconds for a successful run.
+If Sia fails, YT Guard continues to apply local rules and can retry after 60 seconds.
+
+The dashboard shows the Sia verdict and reason for the current video and in
+Recent Videos. Recent Videos shows the playback action separately.
+Only a Sia `block` verdict can trigger a playback action. YT Guard applies
+the current pause setting and Kids grace period before it acts.
+
 ## Deploy to Kubernetes
 
 Runs on any cluster node on the same LAN as the TV (built for a single-node Talos box).

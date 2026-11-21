@@ -78,6 +78,9 @@ spec:
             - {name: PYTHONUNBUFFERED, value: "1"}
             - {name: AUTH_FILE, value: /data/auth.json}
             - {name: RULES_FILE, value: /data/rules.json}
+            - name: SIA_API_TOKEN
+              valueFrom:
+                secretKeyRef: {name: yt-guard-sia, key: token, optional: true}
           ports: [{name: http, containerPort: 8080}]
           readinessProbe:
             httpGet: {path: /healthz, port: http}

@@ -21,8 +21,12 @@ import signal
 import sys
 import time
 from time import monotonic
-import xml.etree.ElementTree as ET
+from collections.abc import Callable
+from functools import partial
 from pathlib import Path
+from urllib.parse import urlsplit
+from uuid import UUID
+import xml.etree.ElementTree as ET
 
 import aiohttp
 from aiohttp import web
@@ -48,6 +52,8 @@ PAIR_REQUEST_TIMEOUT = 8.0
 LIVENESS_TIMEOUT = 60.0
 DEFAULT_KIDS_GRACE = 30
 MAX_KIDS_GRACE = 600
+SIA_RETRY_INTERVAL = 60
+SIA_MATCH = "Sia classification"
 KINDS = ("keywords", "channels", "videos")
 
 logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"), format="%(asctime)s %(message)s", datefmt="%H:%M:%S")
@@ -151,6 +157,85 @@ class Rules:
         return None
 
 
+# ---------------------------------------------------------------- Sia
+
+class SiaClassifier:
+    def __init__(self, session, origin, agent_id, deployment_id, version_id, token):
+        url = urlsplit(origin)
+        if (url.scheme != "https" or not url.hostname or url.username is not None
+                or url.path not in ("", "/") or url.query or url.fragment):
+            raise ValueError("SIA_URL must be an HTTPS origin.")
+        self.session = session
+        self.origin = origin.rstrip("/")
+        self.agent_id, self.deployment_id, self.version_id = (
+            str(self.uuid7(value)) for value in (agent_id, deployment_id, version_id)
+        )
+        self.headers = {"Authorization": f"Bearer {token}"}
+
+    @classmethod
+    def from_env(cls, session):
+        token = os.environ.get("SIA_API_TOKEN")
+        if token:
+            return cls(session, *(os.environ.get(f"SIA_{name}", "") for name in
+                                  ("URL", "AGENT_ID", "DEPLOYMENT_ID", "VERSION_ID")), token)
+        return None
+
+    @staticmethod
+    def uuid7(value):
+        if not isinstance(value, str):
+            raise ValueError("Sia requires a version 7 UUID.")
+        identifier = UUID(value)
+        if identifier.version != 7:
+            raise ValueError("Sia requires a version 7 UUID.")
+        return identifier
+
+    async def request(self, method, path, **kwargs):
+        async with self.session.request(method, self.origin + path, headers=self.headers,
+                                        allow_redirects=False, timeout=aiohttp.ClientTimeout(total=5),
+                                        **kwargs) as response:
+            if response.status not in (200, 201):
+                raise ValueError(f"Sia returned HTTP {response.status}.")
+            data = await response.json()
+            if not isinstance(data, dict):
+                raise ValueError("Invalid Sia response.")
+            return data
+
+    async def classify(self, video_id, info):
+        # Python 3.11 does not supply uuid7. Use a 48-bit timestamp and random payload.
+        raw = bytearray(int(time.time() * 1000).to_bytes(6, "big") + os.urandom(10))
+        raw[6] = (raw[6] & 15) | 112
+        raw[8] = (raw[8] & 63) | 128
+        start = await self.request(
+            "POST", f"/api/agents/{self.agent_id}/deployments/{self.deployment_id}/runs",
+            json={
+                "requestId": str(UUID(bytes=bytes(raw))),
+                "expectedVersionId": self.version_id,
+                "inputs": {"video": {"video_id": video_id, "title": info["title"], "channel": info["channel"]}},
+            },
+        )
+        if start.get("versionId") != self.version_id:
+            raise ValueError("Unexpected Sia run version.")
+        run_id = str(self.uuid7(start.get("runId") or ""))
+        while True:
+            run = await self.request("GET", f"/api/runs/{run_id}")
+            if run.get("id") != run_id or run.get("versionId") != self.version_id:
+                raise ValueError("Unexpected Sia run identity.")
+            if run.get("state") == "succeeded":
+                output = run.get("output")
+                if not isinstance(output, dict) or output.get("completed") is not True or not isinstance(output.get("text"), str):
+                    raise ValueError("Missing Sia output.")
+                verdict = json.loads(output["text"])
+                if (not isinstance(verdict, dict) or verdict.keys() != {"verdict", "reason"}
+                        or verdict["verdict"] not in ("allow", "block", "review")
+                        or not isinstance(verdict["reason"], str) or not verdict["reason"].strip()
+                        or len(verdict["reason"]) > 500):
+                    raise ValueError("Invalid Sia verdict.")
+                return {**verdict, "run_id": run_id}
+            if run.get("state") not in ("pending", "running", "awaiting_verification"):
+                raise ValueError("Sia run did not succeed.")
+            await asyncio.sleep(2)
+
+
 # ---------------------------------------------------------------- TV
 
 async def video_info(session: aiohttp.ClientSession, video_id: str) -> dict:
@@ -194,8 +279,11 @@ async def youtube_visible(session: aiohttp.ClientSession, tv_ip: str) -> bool | 
     return False if seen else None
 
 
-async def close_youtube(session: aiohttp.ClientSession, tv_ip: str, video_id: str, why: str) -> bool:
+async def close_youtube(session: aiohttp.ClientSession, tv_ip: str, video_id: str, why: str,
+                        still_matches: Callable[[], bool] | None = None) -> bool:
     """Stop YouTube independently of Lounge, falling back to Samsung's native app API."""
+    if still_matches and not still_matches():
+        return False
     url = f"http://{tv_ip}:8080/ws/app/YouTube/run"
     try:
         async with session.delete(url, timeout=aiohttp.ClientTimeout(total=2)) as r:
@@ -222,6 +310,8 @@ async def close_youtube(session: aiohttp.ClientSession, tv_ip: str, video_id: st
                 continue
             if app.get("visible") is not True:
                 continue
+            if still_matches and not still_matches():
+                return False
             async with session.delete(url, timeout=aiohttp.ClientTimeout(total=2)) as r:
                 log.info("Samsung close %s (%s) -> HTTP %s", app["name"], why, r.status)
                 if not 200 <= r.status < 300:
@@ -293,11 +383,14 @@ class SnapshotLoungeApi(YtLoungeApi):
 
 class Guard(EventListener):
     def __init__(self, session: aiohttp.ClientSession, rules: Rules, tv_ip: str = TV_IP,
-                 history_path: Path | None = None):
+                 history_path: Path | None = None, classifier: SiaClassifier | None = None):
         super().__init__()
         self.api: YtLoungeApi | None = None
         self.session = session
         self.rules = rules
+        self.classifier = classifier
+        self.classification_tasks: dict[str, asyncio.Task] = {}
+        self.classification_retry_at: dict[str, float] = {}
         self.tv_ip = tv_ip
         self.video_id: str | None = None
         self.info: dict[str, dict] = {}  # video_id -> title/channel/handle (rules re-evaluated every time)
@@ -331,6 +424,43 @@ class Guard(EventListener):
             tmp.replace(self.history_path)
         except OSError as e:
             log.warning("could not save recent videos: %s", e)
+
+    def classification(self, video_id, info):
+        if not self.classifier:
+            return None
+        if video_id in self.classification_tasks:
+            return {"verdict": "checking"}
+        for row in self.recent:
+            result = row.get("classification")
+            if (row["id"] == video_id and row.get("title") == info.get("title")
+                    and row.get("channel") == info.get("channel") and isinstance(result, dict)
+                    and result.get("version_id") == self.classifier.version_id
+                    and result.get("verdict") in ("allow", "block", "review", "unavailable")):
+                return result
+        return None
+
+    async def classify_video(self, video_id, info):
+        try:
+            result = await asyncio.wait_for(self.classifier.classify(video_id, info), 30)
+        except (aiohttp.ClientError, TimeoutError, ValueError) as error:
+            log.warning("Sia classification unavailable for %s (%s)", video_id, type(error).__name__)
+            result = {"verdict": "unavailable"}
+            self.classification_retry_at[video_id] = monotonic() + SIA_RETRY_INTERVAL
+        else:
+            self.classification_retry_at.pop(video_id, None)
+        finally:
+            self.classification_tasks.pop(video_id, None)
+        result["version_id"] = self.classifier.version_id
+        for row in self.recent:
+            previous = row.get("classification")
+            if (row["id"] == video_id and all(row.get(key) == info[key] for key in ("title", "channel"))
+                    and (row is self.recent[0] or not previous or previous.get("verdict") == "unavailable")):
+                row["classification"] = result
+        self.save_recent()
+
+    def record_classification_action(self, row, outcome):
+        row["classification_action"] = outcome
+        self.save_recent()
 
     def connection_lost(self):
         self.connected_since = None
@@ -366,9 +496,12 @@ class Guard(EventListener):
         self.kids_close_ok = None
         self.video_id = video_id
         self.kids_why = None
-        if self.video_id:
+        if video_id:
             self.last_event = time.time()
-            self.kids_why = await self.check(self.video_id, app="kids")
+            why = await self.check(video_id, app="kids")
+            if self.video_id != video_id or not self.kids_detected:
+                return
+            self.kids_why = why
         if self.kids_why:
             if self.kids_since is None or self.kids_pending_video != self.video_id:
                 self.kids_since = monotonic()
@@ -377,7 +510,14 @@ class Guard(EventListener):
             if remaining:
                 self.last_error = f"Matched {self.kids_why}. Switch video or profile within {remaining} seconds."
             else:
-                self.kids_close_ok = await self.close_app(self.video_id, self.kids_why)
+                matched_video = self.video_id
+                why = self.kids_why
+                row = self.recent[0]
+                self.kids_close_ok = await self.close_app(matched_video, why)
+                if self.kids_close_ok is None:
+                    return
+                if why == SIA_MATCH:
+                    self.record_classification_action(row, "App closed" if self.kids_close_ok else "Close failed")
                 if self.kids_close_ok:
                     self.kids_since = None
                     self.kids_pending_video = None
@@ -399,36 +539,85 @@ class Guard(EventListener):
         why = self.rules.match(video_id, info)
         paused = self.rules.paused()
         excluded = app == "kids" and not self.rules.data["include_kids"]
+        classification = self.classification(video_id, info)
+        if classification and classification["verdict"] == "block":
+            why = why or SIA_MATCH
         if not self.recent or self.recent[0]["id"] != video_id or self.recent[0].get("app", "youtube") != app:
             self.recent.appendleft({"t": time.time(), "id": video_id, **info, "why": why,
                                    "paused": paused, "excluded": excluded, "app": app})
             self.save_recent()
-            verdict = ("ALLOW-EXCLUDED" if excluded else "PAUSED-ALLOW" if paused else "BLOCK") if why else "allow"
+            verdict = ("ALLOW-EXCLUDED" if excluded else "PAUSED-ALLOW" if paused else
+                       "MATCH" if why == SIA_MATCH else "BLOCK") if why else "allow"
             log.info("%s %s | %s | %s | %s", verdict, video_id, info["title"], info["channel"], why or "")
         else:
             if (self.recent[0]["why"] != why or self.recent[0].get("paused") != paused
                     or self.recent[0].get("excluded", False) != excluded
-                    or self.recent[0].get("title") != info["title"]):
+                    or any(self.recent[0].get(key) != info[key] for key in ("title", "channel", "handle"))):
+                if any(self.recent[0].get(key) != info[key] for key in ("title", "channel")):
+                    self.recent[0].pop("classification", None)
+                    self.recent[0].pop("classification_action", None)
                 self.recent[0].update(**info, why=why, paused=paused, excluded=excluded)
                 self.save_recent()
+        if classification and classification.get("version_id") and self.recent[0].get("classification") != classification:
+            self.recent[0]["classification"] = classification
+            self.save_recent()
+        retry = classification and classification["verdict"] == "unavailable"
+        now = monotonic()
+        if (self.classifier and (classification is None or retry) and not paused and not excluded and not why
+                and video_id not in self.classification_tasks
+                and now >= self.classification_retry_at.get(video_id, 0)
+                and info["title"] and info["channel"] and re.fullmatch(r"[A-Za-z0-9_-]{11}", video_id)
+                and len(self.classification_tasks) < 2):
+            self.classification_retry_at = {
+                key: at for key, at in self.classification_retry_at.items() if at > now
+            }
+            self.classification_tasks[video_id] = asyncio.create_task(self.classify_video(video_id, info.copy()))
         return None if paused or excluded else why
 
     async def enforce(self, state: State):
         # nowPlaying can arrive inside connect() before the handshake has an AID.
         if self.api and self.connected_since and self.video_id and state in (State.Playing, State.Starting):
-            why = await self.check(self.video_id)
+            video_id = self.video_id
+            why = await self.check(video_id)
+            if self.video_id != video_id or not self.connected_since or self.state not in (State.Playing, State.Starting):
+                return
             if why and time.monotonic() - self.last_action > ACTION_GAP:
+                row = self.recent[0]
                 self.last_action = time.monotonic()
-                if self.backed != self.video_id:
-                    self.backed = self.video_id
-                    ok = await asyncio.wait_for(self.api.send_dpad_command(DpadCommand.BACK), 8)
-                    log.info("back %s (%s) sent=%s", self.video_id, why, ok)
+                if self.backed != video_id:
+                    self.backed = video_id
+                    try:
+                        async with asyncio.timeout(8):
+                            ok = await self.api.send_dpad_command(DpadCommand.BACK)
+                    except (aiohttp.ClientError, TimeoutError):
+                        if why == SIA_MATCH:
+                            self.record_classification_action(row, "Back failed")
+                        raise
+                    log.info("back %s (%s) sent=%s", video_id, why, ok)
+                    if why == SIA_MATCH:
+                        self.record_classification_action(row, "Back sent" if ok else "Back failed")
                 else:
-                    await self.close_app(self.video_id, why)
+                    closed = await self.close_app(video_id, why)
+                    if why == SIA_MATCH and closed is not None:
+                        self.record_classification_action(row, "App closed" if closed else "Close failed")
 
-    async def close_app(self, video_id: str, why: str) -> bool:
-        if await close_youtube(self.session, self.tv_ip, video_id, why):
+    def sia_block_applies(self, video_id: str, kids: bool) -> bool:
+        if self.video_id != video_id or self.kids_detected != kids or self.rules.paused():
+            return False
+        if kids:
+            return self.rules.data["include_kids"] and self.kids_pending_video == video_id
+        return bool(self.connected_since and self.state in (State.Playing, State.Starting))
+
+    async def close_app(self, video_id: str, why: str) -> bool | None:
+        close = close_youtube
+        still_matches = None
+        if why == SIA_MATCH:
+            still_matches = partial(self.sia_block_applies, video_id, self.kids_detected)
+            close = partial(close_youtube, still_matches=still_matches)
+        if await close(self.session, self.tv_ip, video_id, why):
             return True
+        if still_matches and not still_matches():
+            return None  # The observation changed while the request was in progress.
         now = time.monotonic()
         if now - self.last_close_discovery >= DISCOVERY_INTERVAL:
             self.last_close_discovery = now
@@ -439,7 +628,12 @@ class Guard(EventListener):
             if found and found != self.tv_ip:
                 log.info("TV address changed during app blocking: %s -> %s", self.tv_ip, found)
                 self.tv_ip = found
-                return await close_youtube(self.session, found, video_id, why)
+                if still_matches and not still_matches():
+                    return None
+                if await close(self.session, found, video_id, why):
+                    return True
+                if still_matches and not still_matches():
+                    return None
         return False
 
     async def now_playing_changed(self, event):
@@ -728,15 +922,33 @@ def post_button(kind: str, value: str, label: str, action: str = "add", accessib
             f"<input type=hidden name=value value=\"{esc(value)}\"><button aria-label=\"{esc(accessible_label or label)}\">{label}</button></form>")
 
 
+def render_classification(result) -> str:
+    if not isinstance(result, dict):
+        return ""
+    verdict = result.get("verdict")
+    label = {"allow": "Allow", "block": "Block", "review": "Needs review", "checking": "Checking",
+             "unavailable": "Classification unavailable"}.get(verdict) if isinstance(verdict, str) else None
+    if not label:
+        return ""
+    details = [label, result.get("reason")]
+    return '<div class="reason">Sia · ' + " · ".join(esc(detail) for detail in details if detail) + '</div>'
+
+
 def render_recent(guard: Guard) -> str:
     rows = []
     for r in guard.recent:
-        if r.get("excluded"):
+        classification = r.get("classification") or guard.classification(r["id"], r)
+        action = r.get("classification_action")
+        if action:
+            label, css = esc(action), "blocked" if action == "App closed" else "paused"
+        elif r.get("excluded"):
             label, css = "Allowed · Kids excluded", "allowed"
         elif r.get("why") and r.get("paused"):
             label, css = "Allowed while paused", "paused"
-        elif r.get("why"):
+        elif r.get("why") and r["why"] != SIA_MATCH:
             label, css = "Blocked", "blocked"
+        elif r.get("why") == SIA_MATCH or (classification and classification.get("verdict") == "block"):
+            label, css = "No block action recorded", "paused"
         else:
             label, css = "Allowed", "allowed"
         actions = ""
@@ -745,14 +957,15 @@ def render_recent(guard: Guard) -> str:
             channel = r.get("handle") or r.get("channel")
             if channel:
                 actions += post_button("channels", channel, "Block channel")
-        reason = f'<div class="reason">{esc(r["why"])}</div>' if r.get("why") else ""
+        reason = f'<div class="reason">{esc(r["why"])}</div>' if r.get("why") and r["why"] != SIA_MATCH else ""
         rows.append(
             f'<li class="activity-item"><div class="activity-video"><div class="video-line">'
             f'<span class="video-symbol" aria-hidden="true">▶</span><div>'
             f'<a class="video-title" href="https://youtu.be/{esc(r["id"])}" target="_blank" rel="noreferrer">'
             f'{esc(r.get("title") or r["id"])}</a><div class="video-channel">{esc(r.get("channel") or "Channel unavailable")}{" · YouTube Kids" if r.get("app") == "kids" else ""}</div>'
             f'<div class="activity-actions">{actions}</div></div></div></div>'
-            f'<div class="activity-verdict"><span class="verdict {css}">{label}</span>{reason}</div>'
+            f'<div class="activity-verdict"><span class="verdict {css}">{label}</span>{reason}'
+            f'{render_classification(classification)}</div>'
             f'<time class="activity-time" data-t="{r["t"]:.3f}"><span class="date">Loading local date</span>'
             f'<span class="clock">Loading local time</span></time></li>')
     return "".join(rows) or ('<li class="empty-activity"><strong>The next video starts the story.</strong>'
@@ -774,7 +987,7 @@ def render_now(guard: Guard) -> str:
                      else "YouTube Kids · video snapshot; playback state unavailable")
         content = (f'<p class="now-title"><a href="https://youtu.be/{esc(guard.video_id)}" target="_blank" rel="noreferrer">'
                    f'{esc(info.get("title") or guard.video_id)}</a></p><p class="now-channel">{esc(info.get("channel") or "Loading channel…")}</p>'
-                   f'<div class="now-state">{state}</div>')
+                   f'<div class="now-state">{state}</div>{render_classification(guard.classification(guard.video_id, info))}')
     elif guard.kids_detected:
         title = "YouTube Kids was closed" if guard.kids_close_ok else "YouTube Kids is open"
         if guard.rules.paused():
@@ -969,7 +1182,12 @@ async def run():
     rules = Rules(RULES_FILE)
     log.info("rules: %s", json.dumps(rules.data))
     async with aiohttp.ClientSession() as session:
-        guard = Guard(session, rules, TV_IP, history_path=HISTORY_FILE)
+        try:
+            classifier = SiaClassifier.from_env(session)
+        except ValueError:
+            log.error("Sia disabled. Check the HTTPS origin and the agent, deployment, and version UUIDs.")
+            classifier = None
+        guard = Guard(session, rules, TV_IP, history_path=HISTORY_FILE, classifier=classifier)
         runner = web.AppRunner(make_app(guard), access_log=None)
         await runner.setup()
         await web.TCPSite(runner, "0.0.0.0", UI_PORT).start()
@@ -989,6 +1207,10 @@ async def run():
                 await guard_loop(api, guard)
             finally:
                 loop.remove_signal_handler(signal.SIGTERM)
+                tasks = list(guard.classification_tasks.values())
+                for pending in tasks:
+                    pending.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
                 await runner.cleanup()
 
 

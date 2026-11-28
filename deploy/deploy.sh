@@ -20,7 +20,6 @@ kubectl -n yt-guard create configmap yt-guard-env \
   --from-literal=SIA_AGENT_ID="${SIA_AGENT_ID:-}" \
   --from-literal=SIA_DEPLOYMENT_ID="${SIA_DEPLOYMENT_ID:-}" \
   --from-literal=SIA_VERSION_ID="${SIA_VERSION_ID:-}" \
-  --from-literal=SIA_PUBLIC_VIDEO_EVIDENCE="${SIA_PUBLIC_VIDEO_EVIDENCE:-0}" \
   --dry-run=client -o yaml | kubectl apply -f -
 kubectl -n yt-guard create configmap yt-guard-script --from-file=yt_guard.py --from-file=ui.html \
   --dry-run=client -o yaml | kubectl apply -f -

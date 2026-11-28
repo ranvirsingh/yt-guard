@@ -81,12 +81,6 @@ spec:
             - name: SIA_API_TOKEN
               valueFrom:
                 secretKeyRef: {name: yt-guard-sia, key: token, optional: true}
-            - name: SIA_ACCESS_CLIENT_ID
-              valueFrom:
-                secretKeyRef: {name: yt-guard-sia, key: access-client-id, optional: true}
-            - name: SIA_ACCESS_CLIENT_SECRET
-              valueFrom:
-                secretKeyRef: {name: yt-guard-sia, key: access-client-secret, optional: true}
           ports: [{name: http, containerPort: 8080}]
           readinessProbe:
             httpGet: {path: /healthz, port: http}

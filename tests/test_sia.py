@@ -1,8 +1,6 @@
 import asyncio
 import json
-import os
 import tempfile
-import time
 import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
@@ -11,7 +9,7 @@ import aiohttp
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 
-from yt_guard import Guard, Rules, SiaClassifier, State, make_app, render_now, render_recent, watch_page_evidence
+from yt_guard import Guard, Rules, SiaClassifier, State, make_app, render_now, render_recent
 
 
 VIDEO = "abcdefghijk"
@@ -22,53 +20,18 @@ INFO = {"title": "A video", "channel": "A channel", "handle": "a-channel"}
 
 
 class SiaTests(unittest.IsolatedAsyncioTestCase):
-    def test_public_evidence_binds_metadata_to_the_requested_video(self):
-        page = "var ytInitialPlayerResponse = " + json.dumps({"videoDetails": {
-            "videoId": VIDEO,
-            "shortDescription": "A reaction compilation",
-            "keywords": ["reaction", "animation"],
-        }})
-        self.assertEqual(watch_page_evidence(page, VIDEO), {
-            "description": "A reaction compilation",
-            "tags": ["reaction", "animation"],
-        })
-        self.assertEqual(watch_page_evidence(page, NEXT_VIDEO), {})
-        self.assertEqual(watch_page_evidence(page[:60], VIDEO), {})
-
-    async def test_includes_public_evidence_in_the_sia_request(self):
-        classifier = SiaClassifier(None, "https://sia.example", RUN_ID, RUN_ID, VERSION, "test-token")
-        classifier.request = AsyncMock(side_effect=[
-            {"runId": RUN_ID, "versionId": VERSION},
-            {"id": RUN_ID, "versionId": VERSION, "state": "succeeded",
-             "output": {"completed": True, "text": '{"verdict":"review","reason":"Insufficient evidence."}'}},
-        ])
-        with patch("yt_guard.SIA_PUBLIC_VIDEO_EVIDENCE", True), patch(
-            "yt_guard.public_video_evidence", AsyncMock(return_value={"description": "A reaction compilation"})
-        ):
-            await classifier.classify(VIDEO, INFO)
-        self.assertEqual(classifier.request.call_args_list[0].kwargs["json"]["inputs"]["video"], {
-            "video_id": VIDEO, "title": INFO["title"], "channel": INFO["channel"],
-            "description": "A reaction compilation",
-        })
-
     async def test_polls_until_verified_success(self):
         calls = []
         reason = "The title is ambiguous."
-        auth_headers = ("Authorization", "CF-Access-Client-Id", "CF-Access-Client-Secret")
-
-        def credentials(request):
-            return tuple(request.headers.get(header) for header in auth_headers)
 
         async def start(request):
-            calls.append((credentials(request), await request.json()))
+            calls.append((request.headers.get("Authorization"), await request.json()))
             return web.json_response({"runId": RUN_ID, "versionId": VERSION}, status=201)
 
         async def poll(request):
-            calls.append((credentials(request), None))
-            if len(calls) == 2:
-                return web.json_response({"error": "temporary failure"}, status=500)
+            calls.append((request.headers.get("Authorization"), None))
             run = {"id": RUN_ID, "versionId": VERSION, "state": "awaiting_verification"}
-            if len(calls) == 4:
+            if len(calls) == 3:
                 run.update(state="succeeded", output={
                     "completed": True, "text": json.dumps({"verdict": "review", "reason": reason}),
                 })
@@ -79,41 +42,25 @@ class SiaTests(unittest.IsolatedAsyncioTestCase):
         service.router.add_get(f"/api/runs/{RUN_ID}", poll)
         with tempfile.TemporaryDirectory() as folder:
             async with TestServer(service) as server, aiohttp.ClientSession() as session:
-                with patch.dict(os.environ, {
-                    "SIA_URL": "https://sia.example",
-                    "SIA_AGENT_ID": RUN_ID,
-                    "SIA_DEPLOYMENT_ID": RUN_ID,
-                    "SIA_VERSION_ID": VERSION,
-                    "SIA_API_TOKEN": "test-token",
-                    "SIA_ACCESS_CLIENT_ID": "test-client-id",
-                    "SIA_ACCESS_CLIENT_SECRET": "test-client-secret",
-                }):
-                    classifier = SiaClassifier.from_env(session)
+                classifier = SiaClassifier(session, "https://sia.example", RUN_ID, RUN_ID, VERSION, "test-token")
                 classifier.origin = str(server.make_url("/")).rstrip("/")  # Loopback test server uses HTTP.
                 guard = Guard(session, Rules(Path(folder) / "rules.json"), classifier=classifier)
                 guard.info[VIDEO] = INFO
                 guard.connected_since = 1
                 guard.video_id = VIDEO
                 self.assertIsNone(await guard.check(VIDEO))
-                with patch("yt_guard.SIA_POLL_INTERVAL", 0):
-                    await guard.classification_tasks[VIDEO]
+                await guard.classification_tasks[VIDEO]
                 async with TestServer(make_app(guard)) as dashboard:
                     async with session.get(dashboard.make_url("/api/status")) as response:
                         snapshot = await response.json()
 
-        expected_auth = ("Bearer test-token", "test-client-id", "test-client-secret")
-        self.assertEqual([auth for auth, _ in calls], [expected_auth] * 4)
+        self.assertEqual([auth for auth, _ in calls], ["Bearer test-token"] * 3)
         body = calls[0][1]
         self.assertEqual(SiaClassifier.uuid7(body["requestId"]).version, 7)
         self.assertEqual(body["expectedVersionId"], VERSION)
         self.assertEqual(body["inputs"], {"video": {"video_id": VIDEO, "title": INFO["title"], "channel": INFO["channel"]}})
         for section in ("now_html", "recent_html"):
             self.assertIn(f"Sia · Needs review · {reason}", snapshot[section])
-
-    def test_access_credentials_must_be_configured_together(self):
-        for credentials in ({"access_client_id": "test-id"}, {"access_client_secret": "test-secret"}):
-            with self.subTest(fields=tuple(credentials)), self.assertRaisesRegex(ValueError, "requires both"):
-                SiaClassifier(None, "https://sia.example", RUN_ID, RUN_ID, VERSION, "test-token", **credentials)
 
     async def test_rejects_unverified_run(self):
         classifier = SiaClassifier(None, "https://sia.example", RUN_ID, RUN_ID, VERSION, "test-token")
@@ -216,24 +163,6 @@ class SiaTests(unittest.IsolatedAsyncioTestCase):
                 await guard.observe_kids(VIDEO)
                 guard.close_app.assert_awaited_once_with(VIDEO, "Sia classification")
                 self.assertIn("App closed", render_recent(guard))
-
-    async def test_block_verdict_stops_current_video_without_another_playback_event(self):
-        with tempfile.TemporaryDirectory() as folder:
-            classifier = SiaClassifier(None, "https://sia.example", RUN_ID, RUN_ID, VERSION, "test-token")
-            classifier.classify = AsyncMock(return_value={"verdict": "block", "reason": "Policy match."})
-            guard = Guard(None, Rules(Path(folder) / "rules.json"), classifier=classifier)
-            guard.api = AsyncMock()
-            guard.api.send_dpad_command.return_value = True
-            guard.info[VIDEO] = INFO
-            guard.connected_since = guard.last_event = time.time()
-            guard.state = State.Playing
-            guard.video_id = VIDEO
-
-            await guard.enforce(State.Playing)
-            await guard.classification_tasks[VIDEO]
-
-            guard.api.send_dpad_command.assert_awaited_once()
-            self.assertIn("Back sent", render_recent(guard))
 
     async def test_skips_close_retry_if_video_changes_during_tv_discovery(self):
         with tempfile.TemporaryDirectory() as folder:

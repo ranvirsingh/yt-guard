@@ -57,13 +57,19 @@ For a local run, set `SIA_API_TOKEN` to a token with `operator:decide` and
 `operator:read` scopes. For Kubernetes, store the token in the `token` key of
 the `yt-guard-sia` Secret in the `yt-guard` namespace.
 
+If Cloudflare Access protects Sia, use a service token that the Access policy
+accepts. Set `SIA_ACCESS_CLIENT_ID` and `SIA_ACCESS_CLIENT_SECRET` for a local run.
+For Kubernetes, store both values in the same Secret. Use the keys
+`access-client-id` and `access-client-secret`.
+
 The agent must accept one object input named `video`. Its fields are
 `video_id`, `title`, and `channel`. The agent must return a JSON object with
 `verdict` (`allow`, `block`, or `review`) and a `reason` of 1 to 500 characters.
 
 YT Guard sends a video to Sia when the title and channel are available and
 the video passes local rules. It starts requests when blocking is active and
-the app is included. It waits up to 30 seconds for a successful run.
+the app is included. It waits up to 90 seconds for a successful run. Each Sia
+API request has a 20-second timeout. Playback checks continue during that time.
 If Sia fails, YT Guard continues to apply local rules and can retry after 60 seconds.
 
 The dashboard shows the Sia verdict and reason for the current video and in

@@ -53,6 +53,12 @@ LIVENESS_TIMEOUT = 60.0
 DEFAULT_KIDS_GRACE = 30
 MAX_KIDS_GRACE = 600
 SIA_RETRY_INTERVAL = 60
+SIA_REQUEST_TIMEOUT = 20
+SIA_CLASSIFICATION_TIMEOUT = 90
+SIA_POLL_INTERVAL = 5
+SIA_PUBLIC_VIDEO_EVIDENCE = os.environ.get("SIA_PUBLIC_VIDEO_EVIDENCE") == "1"
+WATCH_PAGE_LIMIT = 1536 * 1024
+WATCH_PLAYER_OBJECT = re.compile(r"\bytInitialPlayerResponse\s*=\s*")
 SIA_MATCH = "Sia classification"
 KINDS = ("keywords", "channels", "videos")
 
@@ -159,8 +165,13 @@ class Rules:
 
 # ---------------------------------------------------------------- Sia
 
+class SiaReadUnavailable(Exception):
+    """A run lookup can be retried without starting another run."""
+
+
 class SiaClassifier:
-    def __init__(self, session, origin, agent_id, deployment_id, version_id, token):
+    def __init__(self, session, origin, agent_id, deployment_id, version_id, token, *,
+                 access_client_id="", access_client_secret=""):
         url = urlsplit(origin)
         if (url.scheme != "https" or not url.hostname or url.username is not None
                 or url.path not in ("", "/") or url.query or url.fragment):
@@ -171,14 +182,25 @@ class SiaClassifier:
             str(self.uuid7(value)) for value in (agent_id, deployment_id, version_id)
         )
         self.headers = {"Authorization": f"Bearer {token}"}
+        if bool(access_client_id) != bool(access_client_secret):
+            raise ValueError("Cloudflare Access requires both a client ID and a client secret.")
+        if access_client_id:
+            self.headers.update({
+                "CF-Access-Client-Id": access_client_id,
+                "CF-Access-Client-Secret": access_client_secret,
+            })
 
     @classmethod
     def from_env(cls, session):
         token = os.environ.get("SIA_API_TOKEN")
-        if token:
-            return cls(session, *(os.environ.get(f"SIA_{name}", "") for name in
-                                  ("URL", "AGENT_ID", "DEPLOYMENT_ID", "VERSION_ID")), token)
-        return None
+        if not token:
+            return None
+        return cls(
+            session, os.environ.get("SIA_URL", ""), os.environ.get("SIA_AGENT_ID", ""),
+            os.environ.get("SIA_DEPLOYMENT_ID", ""), os.environ.get("SIA_VERSION_ID", ""), token,
+            access_client_id=os.environ.get("SIA_ACCESS_CLIENT_ID", ""),
+            access_client_secret=os.environ.get("SIA_ACCESS_CLIENT_SECRET", ""),
+        )
 
     @staticmethod
     def uuid7(value):
@@ -191,8 +213,10 @@ class SiaClassifier:
 
     async def request(self, method, path, **kwargs):
         async with self.session.request(method, self.origin + path, headers=self.headers,
-                                        allow_redirects=False, timeout=aiohttp.ClientTimeout(total=5),
+                                        allow_redirects=False, timeout=aiohttp.ClientTimeout(total=SIA_REQUEST_TIMEOUT),
                                         **kwargs) as response:
+            if method == "GET" and response.status in (500, 502, 503, 504):
+                raise SiaReadUnavailable(f"Sia returned HTTP {response.status}.")
             if response.status not in (200, 201):
                 raise ValueError(f"Sia returned HTTP {response.status}.")
             data = await response.json()
@@ -205,19 +229,26 @@ class SiaClassifier:
         raw = bytearray(int(time.time() * 1000).to_bytes(6, "big") + os.urandom(10))
         raw[6] = (raw[6] & 15) | 112
         raw[8] = (raw[8] & 63) | 128
+        video = {"video_id": video_id, "title": info["title"], "channel": info["channel"]}
+        if SIA_PUBLIC_VIDEO_EVIDENCE:
+            video.update(await public_video_evidence(self.session, video_id))
         start = await self.request(
             "POST", f"/api/agents/{self.agent_id}/deployments/{self.deployment_id}/runs",
             json={
                 "requestId": str(UUID(bytes=bytes(raw))),
                 "expectedVersionId": self.version_id,
-                "inputs": {"video": {"video_id": video_id, "title": info["title"], "channel": info["channel"]}},
+                "inputs": {"video": video},
             },
         )
         if start.get("versionId") != self.version_id:
             raise ValueError("Unexpected Sia run version.")
         run_id = str(self.uuid7(start.get("runId") or ""))
         while True:
-            run = await self.request("GET", f"/api/runs/{run_id}")
+            try:
+                run = await self.request("GET", f"/api/runs/{run_id}")
+            except (SiaReadUnavailable, TimeoutError):
+                await asyncio.sleep(SIA_POLL_INTERVAL)
+                continue
             if run.get("id") != run_id or run.get("versionId") != self.version_id:
                 raise ValueError("Unexpected Sia run identity.")
             if run.get("state") == "succeeded":
@@ -233,10 +264,56 @@ class SiaClassifier:
                 return {**verdict, "run_id": run_id}
             if run.get("state") not in ("pending", "running", "awaiting_verification"):
                 raise ValueError("Sia run did not succeed.")
-            await asyncio.sleep(2)
+            await asyncio.sleep(SIA_POLL_INTERVAL)
 
 
 # ---------------------------------------------------------------- TV
+
+def bounded_evidence_text(value: str, length: int) -> str:
+    # Sia measures strings in UTF-16 code units.
+    return value.strip().encode("utf-16-le", errors="replace")[:2 * length].decode("utf-16-le", errors="ignore")
+
+
+def watch_page_evidence(page: str, video_id: str) -> dict:
+    player = WATCH_PLAYER_OBJECT.search(page)
+    if not player:
+        return {}
+    try:
+        payload, _ = json.JSONDecoder().raw_decode(page, player.end())
+    except (ValueError, RecursionError):
+        return {}
+    details = payload.get("videoDetails") if isinstance(payload, dict) else None
+    if not isinstance(details, dict) or details.get("videoId") != video_id:
+        return {}
+    evidence = {}
+    description = details.get("shortDescription")
+    if isinstance(description, str) and description.strip():
+        evidence["description"] = bounded_evidence_text(description, 2000)
+    keywords = details.get("keywords")
+    if isinstance(keywords, list):
+        tags = [bounded_evidence_text(tag, 100)
+                for tag in keywords[:12] if isinstance(tag, str) and tag.strip()]
+        if tags:
+            evidence["tags"] = tags
+    return evidence
+
+
+async def public_video_evidence(session: aiohttp.ClientSession, video_id: str) -> dict:
+    if not re.fullmatch(r"[A-Za-z0-9_-]{11}", video_id):
+        return {}
+    url = f"https://www.youtube.com/watch?v={video_id}"
+    try:
+        async with session.get(url, allow_redirects=False, timeout=aiohttp.ClientTimeout(total=4)) as response:
+            if response.status != 200:
+                return {}
+            page = bytearray()
+            async for chunk in response.content.iter_chunked(16 * 1024):
+                page.extend(chunk[:WATCH_PAGE_LIMIT - len(page)])
+                if len(page) >= WATCH_PAGE_LIMIT:
+                    break
+        return watch_page_evidence(page.decode("utf-8", errors="replace"), video_id)
+    except (aiohttp.ClientError, TimeoutError):
+        return {}
 
 async def video_info(session: aiohttp.ClientSession, video_id: str) -> dict:
     url = f"https://www.youtube.com/oembed?format=json&url=https://www.youtube.com/watch?v={video_id}"
@@ -441,7 +518,7 @@ class Guard(EventListener):
 
     async def classify_video(self, video_id, info):
         try:
-            result = await asyncio.wait_for(self.classifier.classify(video_id, info), 30)
+            result = await asyncio.wait_for(self.classifier.classify(video_id, info), SIA_CLASSIFICATION_TIMEOUT)
         except (aiohttp.ClientError, TimeoutError, ValueError) as error:
             log.warning("Sia classification unavailable for %s (%s)", video_id, type(error).__name__)
             result = {"verdict": "unavailable"}
@@ -457,6 +534,12 @@ class Guard(EventListener):
                     and (row is self.recent[0] or not previous or previous.get("verdict") == "unavailable")):
                 row["classification"] = result
         self.save_recent()
+        if (result["verdict"] == "block" and self.sia_block_applies(video_id, kids=False)
+                and self.last_event and time.time() - self.last_event <= 2 * POLL_INTERVAL):
+            try:
+                await self.enforce(self.state)
+            except (aiohttp.ClientError, TimeoutError) as error:
+                log.warning("Immediate Sia block could not complete for %s (%s)", video_id, type(error).__name__)
 
     def record_classification_action(self, row, outcome):
         row["classification_action"] = outcome
@@ -1185,7 +1268,7 @@ async def run():
         try:
             classifier = SiaClassifier.from_env(session)
         except ValueError:
-            log.error("Sia disabled. Check the HTTPS origin and the agent, deployment, and version UUIDs.")
+            log.error("Sia disabled. Check the HTTPS origin, deployment UUIDs, and Access credentials.")
             classifier = None
         guard = Guard(session, rules, TV_IP, history_path=HISTORY_FILE, classifier=classifier)
         runner = web.AppRunner(make_app(guard), access_log=None)

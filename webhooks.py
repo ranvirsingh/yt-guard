@@ -1,13 +1,14 @@
-"""HTTP helpers for signed deliveries and key-authenticated callbacks."""
+"""HTTP client for signed events and delivery results."""
 
 import asyncio
 import hmac
 import json
 import re
-from urllib.parse import urlsplit
+import time
+from urllib.parse import quote, urlsplit
 
 import aiohttp
-from aiohttp import web
+from yarl import URL
 
 
 def _validate_header_name(name: str) -> None:
@@ -19,14 +20,18 @@ class SignedWebhookClient:
     def __init__(self, session, url: str, secret: str, *,
                  signature_header: str = "X-Webhook-Signature",
                  delivery_id_header: str = "X-Webhook-Delivery",
-                 signature_prefix: str = "sha256="):
+                 signature_prefix: str = "sha256=",
+                 timestamp_header: str = "X-Sia-Timestamp"):
         target = urlsplit(url)
         if target.scheme != "https" or not target.hostname or target.username is not None or target.fragment:
             raise ValueError("The webhook URL must use HTTPS.")
         _validate_header_name(signature_header)
         _validate_header_name(delivery_id_header)
+        _validate_header_name(timestamp_header)
         if len({"content-type", signature_header.lower(), delivery_id_header.lower()}) != 3:
             raise ValueError("The signature and delivery ID need distinct headers apart from Content-Type.")
+        if signature_header.lower() == timestamp_header.lower():
+            raise ValueError("The signature and timestamp need distinct headers.")
         if not secret or not re.fullmatch(r"[ -~]{0,32}", signature_prefix):
             raise ValueError("Invalid webhook signing configuration.")
         self.session = session
@@ -35,6 +40,7 @@ class SignedWebhookClient:
         self.signature_header = signature_header
         self.delivery_id_header = delivery_id_header
         self.signature_prefix = signature_prefix
+        self.timestamp_header = timestamp_header
 
     async def post(self, delivery_id: str, payload: dict) -> None:
         body = json.dumps(payload, separators=(",", ":"), allow_nan=False).encode("utf-8")
@@ -57,40 +63,31 @@ class SignedWebhookClient:
                     raise
             await asyncio.sleep(0.25)
 
-
-class AuthenticatedCallbackReceiver:
-    def __init__(self, key: str, *, key_header: str = "X-Callback-Key", max_body_size: int = 8192):
-        _validate_header_name(key_header)
-        if not re.fullmatch(r"[!-~]+", key):
-            raise ValueError("The callback key must contain visible ASCII characters.")
-        if max_body_size < 1:
-            raise ValueError("The callback body size limit must be positive.")
-        self.key = key.encode("ascii")
-        self.key_header = key_header
-        self.max_body_size = max_body_size
-
-    async def read_json(self, request: web.Request) -> dict:
-        keys = request.headers.getall(self.key_header, [])
-        if len(keys) != 1 or not hmac.compare_digest(self.key, keys[0].encode("utf-8", "surrogateescape")):
-            raise web.HTTPUnauthorized()
-        if request.content_type != "application/json" or request.headers.get("Content-Encoding", "identity").lower() != "identity":
-            raise web.HTTPUnsupportedMediaType()
-
-        def too_large(size):
-            return web.HTTPRequestEntityTooLarge(max_size=self.max_body_size, actual_size=size)
-
-        if request.content_length is not None and request.content_length > self.max_body_size:
-            raise too_large(request.content_length)
-        body = bytearray()
-        async for chunk in request.content.iter_chunked(self.max_body_size):
-            size = len(body) + len(chunk)
-            if size > self.max_body_size:
-                raise too_large(size)
-            body.extend(chunk)
+    async def read_result(self, delivery_id: str) -> tuple[str, dict | None]:
+        event_url = URL(self.url)
+        path = event_url.raw_path.rstrip("/") + "/deliveries/" + quote(delivery_id, safe="")
+        url = event_url.with_path(path, encoded=True)
+        timestamp = str(int(time.time()))
+        message = f"GET\n{url.raw_path}\n{timestamp}".encode("utf-8")
+        signature = hmac.digest(self.secret, message, "sha256").hex()
+        headers = {
+            self.signature_header: self.signature_prefix + signature,
+            self.timestamp_header: timestamp,
+        }
         try:
-            payload = json.loads(body.decode("utf-8"))
-        except (ValueError, RecursionError):
-            raise web.HTTPBadRequest() from None
-        if not isinstance(payload, dict):
-            raise web.HTTPBadRequest()
-        return payload
+            async with self.session.get(url, headers=headers, allow_redirects=False,
+                                        timeout=aiohttp.ClientTimeout(total=5)) as response:
+                if response.status != 200:
+                    raise ValueError(f"Delivery result returned HTTP {response.status}.")
+                payload = await response.json()
+        except RecursionError:
+            raise ValueError("Invalid delivery result.") from None
+        if not isinstance(payload, dict) or payload.get("deliveryId") != delivery_id:
+            raise ValueError("Invalid delivery result.")
+        state = payload.get("state")
+        if state in ("pending", "failed"):
+            return state, None
+        output = payload.get("output")
+        if state == "succeeded" and isinstance(output, dict):
+            return state, output
+        raise ValueError("Invalid delivery result.")

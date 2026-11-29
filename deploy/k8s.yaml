@@ -78,9 +78,12 @@ spec:
             - {name: PYTHONUNBUFFERED, value: "1"}
             - {name: AUTH_FILE, value: /data/auth.json}
             - {name: RULES_FILE, value: /data/rules.json}
-            - name: SIA_API_TOKEN
+            - name: SIA_TRIGGER_SIGNING_SECRET
               valueFrom:
-                secretKeyRef: {name: yt-guard-sia, key: token, optional: true}
+                secretKeyRef: {name: yt-guard-webhooks, key: trigger-signing-secret, optional: true}
+            - name: SIA_CALLBACK_KEY
+              valueFrom:
+                secretKeyRef: {name: yt-guard-webhooks, key: callback-key, optional: true}
           ports: [{name: http, containerPort: 8080}]
           readinessProbe:
             httpGet: {path: /healthz, port: http}

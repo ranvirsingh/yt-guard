@@ -17,15 +17,15 @@ import logging
 import math
 import os
 import re
+import secrets
 import signal
 import sys
 import time
 from time import monotonic
 from collections.abc import Callable
 from functools import partial
+from hashlib import sha256
 from pathlib import Path
-from urllib.parse import urlsplit
-from uuid import UUID
 import xml.etree.ElementTree as ET
 
 import aiohttp
@@ -34,6 +34,8 @@ from pyytlounge import EventListener, State, YtLoungeApi
 from pyytlounge.dial import get_screen_id_from_dial
 from pyytlounge.exceptions import NotSupportedException
 from pyytlounge.models import DpadCommand
+
+from webhooks import AuthenticatedCallbackReceiver, SignedWebhookClient
 
 HERE = Path(__file__).parent
 AUTH = Path(os.environ.get("AUTH_FILE", HERE / "auth.json"))
@@ -52,6 +54,7 @@ PAIR_REQUEST_TIMEOUT = 8.0
 LIVENESS_TIMEOUT = 60.0
 DEFAULT_KIDS_GRACE = 30
 MAX_KIDS_GRACE = 600
+SIA_TIMEOUT = 30
 SIA_RETRY_INTERVAL = 60
 SIA_MATCH = "Sia classification"
 KINDS = ("keywords", "channels", "videos")
@@ -160,80 +163,66 @@ class Rules:
 # ---------------------------------------------------------------- Sia
 
 class SiaClassifier:
-    def __init__(self, session, origin, agent_id, deployment_id, version_id, token):
-        url = urlsplit(origin)
-        if (url.scheme != "https" or not url.hostname or url.username is not None
-                or url.path not in ("", "/") or url.query or url.fragment):
-            raise ValueError("SIA_URL must be an HTTPS origin.")
-        self.session = session
-        self.origin = origin.rstrip("/")
-        self.agent_id, self.deployment_id, self.version_id = (
-            str(self.uuid7(value)) for value in (agent_id, deployment_id, version_id)
-        )
-        self.headers = {"Authorization": f"Bearer {token}"}
+    def __init__(self, client: SignedWebhookClient, receiver: AuthenticatedCallbackReceiver):
+        self.client = client
+        self.receiver = receiver
+        # A Sia trigger is bound to one deployment revision and version.
+        self.trigger_key = sha256(client.url.encode("utf-8")).hexdigest()
+        self.pending: dict[str, asyncio.Future] = {}
 
     @classmethod
     def from_env(cls, session):
-        token = os.environ.get("SIA_API_TOKEN")
-        if token:
-            return cls(session, *(os.environ.get(f"SIA_{name}", "") for name in
-                                  ("URL", "AGENT_ID", "DEPLOYMENT_ID", "VERSION_ID")), token)
-        return None
-
-    @staticmethod
-    def uuid7(value):
-        if not isinstance(value, str):
-            raise ValueError("Sia requires a version 7 UUID.")
-        identifier = UUID(value)
-        if identifier.version != 7:
-            raise ValueError("Sia requires a version 7 UUID.")
-        return identifier
-
-    async def request(self, method, path, **kwargs):
-        async with self.session.request(method, self.origin + path, headers=self.headers,
-                                        allow_redirects=False, timeout=aiohttp.ClientTimeout(total=5),
-                                        **kwargs) as response:
-            if response.status not in (200, 201):
-                raise ValueError(f"Sia returned HTTP {response.status}.")
-            data = await response.json()
-            if not isinstance(data, dict):
-                raise ValueError("Invalid Sia response.")
-            return data
+        url = os.environ.get("SIA_TRIGGER_URL")
+        if not url:
+            return None
+        client = SignedWebhookClient(
+            session, url, os.environ.get("SIA_TRIGGER_SIGNING_SECRET", ""),
+            signature_header=os.environ.get("SIA_SIGNATURE_HEADER") or "X-YT-Guard-Signature",
+            delivery_id_header=os.environ.get("SIA_DELIVERY_ID_HEADER") or "X-YT-Guard-Delivery",
+            signature_prefix=os.environ.get("SIA_SIGNATURE_PREFIX", "sha256="),
+        )
+        receiver = AuthenticatedCallbackReceiver(
+            os.environ.get("SIA_CALLBACK_KEY", ""),
+            key_header=os.environ.get("SIA_CALLBACK_KEY_HEADER") or "X-Callback-Key",
+        )
+        return cls(client, receiver)
 
     async def classify(self, video_id, info):
-        # Python 3.11 does not supply uuid7. Use a 48-bit timestamp and random payload.
-        raw = bytearray(int(time.time() * 1000).to_bytes(6, "big") + os.urandom(10))
-        raw[6] = (raw[6] & 15) | 112
-        raw[8] = (raw[8] & 63) | 128
-        start = await self.request(
-            "POST", f"/api/agents/{self.agent_id}/deployments/{self.deployment_id}/runs",
-            json={
-                "requestId": str(UUID(bytes=bytes(raw))),
-                "expectedVersionId": self.version_id,
-                "inputs": {"video": {"video_id": video_id, "title": info["title"], "channel": info["channel"]}},
-            },
-        )
-        if start.get("versionId") != self.version_id:
-            raise ValueError("Unexpected Sia run version.")
-        run_id = str(self.uuid7(start.get("runId") or ""))
-        while True:
-            run = await self.request("GET", f"/api/runs/{run_id}")
-            if run.get("id") != run_id or run.get("versionId") != self.version_id:
-                raise ValueError("Unexpected Sia run identity.")
-            if run.get("state") == "succeeded":
-                output = run.get("output")
-                if not isinstance(output, dict) or output.get("completed") is not True or not isinstance(output.get("text"), str):
-                    raise ValueError("Missing Sia output.")
-                verdict = json.loads(output["text"])
-                if (not isinstance(verdict, dict) or verdict.keys() != {"verdict", "reason"}
-                        or verdict["verdict"] not in ("allow", "block", "review")
-                        or not isinstance(verdict["reason"], str) or not verdict["reason"].strip()
-                        or len(verdict["reason"]) > 500):
-                    raise ValueError("Invalid Sia verdict.")
-                return {**verdict, "run_id": run_id}
-            if run.get("state") not in ("pending", "running", "awaiting_verification"):
-                raise ValueError("Sia run did not succeed.")
-            await asyncio.sleep(2)
+        delivery_id = secrets.token_hex(16)
+        result = asyncio.get_running_loop().create_future()
+        # The callback can arrive before the trigger returns its response.
+        self.pending[delivery_id] = result
+        try:
+            try:
+                await self.client.post(delivery_id, {
+                    "delivery_id": delivery_id,
+                    "video": {"video_id": video_id, "title": info["title"], "channel": info["channel"]},
+                })
+            except (aiohttp.ClientError, TimeoutError, ValueError):
+                # A verified callback can complete the request even if the trigger response is lost.
+                if not result.done():
+                    raise
+            return await result
+        finally:
+            self.pending.pop(delivery_id)
+
+    async def receive_callback(self, request: web.Request) -> web.Response:
+        payload = await self.receiver.read_json(request)
+        delivery_id = payload.get("delivery_id")
+        verdict, reason = payload.get("verdict"), payload.get("reason")
+        if (payload.keys() != {"delivery_id", "verdict", "reason"}
+                or not isinstance(delivery_id, str) or not re.fullmatch(r"[0-9a-f]{32}", delivery_id)
+                or verdict not in ("allow", "block", "review")
+                or not isinstance(reason, str) or not reason.strip() or len(reason) > 500
+                or re.search(r"[\x00\ud800-\udfff]", reason)):
+            raise web.HTTPBadRequest()
+        result = self.pending.get(delivery_id)
+        if result is None:
+            raise web.HTTPNotFound()
+        if result.done():
+            raise web.HTTPConflict()
+        result.set_result({"verdict": verdict, "reason": reason})
+        return web.Response(status=204)
 
 
 # ---------------------------------------------------------------- TV
@@ -434,14 +423,14 @@ class Guard(EventListener):
             result = row.get("classification")
             if (row["id"] == video_id and row.get("title") == info.get("title")
                     and row.get("channel") == info.get("channel") and isinstance(result, dict)
-                    and result.get("version_id") == self.classifier.version_id
+                    and result.get("trigger_key") == self.classifier.trigger_key
                     and result.get("verdict") in ("allow", "block", "review", "unavailable")):
                 return result
         return None
 
     async def classify_video(self, video_id, info):
         try:
-            result = await asyncio.wait_for(self.classifier.classify(video_id, info), 30)
+            result = await asyncio.wait_for(self.classifier.classify(video_id, info), SIA_TIMEOUT)
         except (aiohttp.ClientError, TimeoutError, ValueError) as error:
             log.warning("Sia classification unavailable for %s (%s)", video_id, type(error).__name__)
             result = {"verdict": "unavailable"}
@@ -450,7 +439,7 @@ class Guard(EventListener):
             self.classification_retry_at.pop(video_id, None)
         finally:
             self.classification_tasks.pop(video_id, None)
-        result["version_id"] = self.classifier.version_id
+        result["trigger_key"] = self.classifier.trigger_key
         for row in self.recent:
             previous = row.get("classification")
             if (row["id"] == video_id and all(row.get(key) == info[key] for key in ("title", "channel"))
@@ -558,7 +547,7 @@ class Guard(EventListener):
                     self.recent[0].pop("classification_action", None)
                 self.recent[0].update(**info, why=why, paused=paused, excluded=excluded)
                 self.save_recent()
-        if classification and classification.get("version_id") and self.recent[0].get("classification") != classification:
+        if classification and classification.get("trigger_key") and self.recent[0].get("classification") != classification:
             self.recent[0]["classification"] = classification
             self.save_recent()
         retry = classification and classification["verdict"] == "unavailable"
@@ -1173,19 +1162,21 @@ def make_app(guard: Guard) -> web.Application:
 
     app = web.Application()
     app.add_routes([web.get("/", index), web.get("/api/status", status), web.post("/add", add), web.post("/remove", remove), web.post("/pause", pause), web.post("/settings/kids", kids_settings), web.get("/healthz", healthz), web.get("/livez", livez)])
+    if guard.classifier is not None:
+        app.router.add_post("/api/classification/callback", guard.classifier.receive_callback)
     return app
 
 
 async def run():
     if not TV_IP:
-        sys.exit("Set TV_IP to the TV's address on your network, e.g. TV_IP=192.168.1.50")
+        sys.exit("Set TV_IP to the TV's address on your network, e.g. TV_IP=192.0.2.50")
     rules = Rules(RULES_FILE)
     log.info("rules: %s", json.dumps(rules.data))
     async with aiohttp.ClientSession() as session:
         try:
             classifier = SiaClassifier.from_env(session)
         except ValueError:
-            log.error("Sia disabled. Check the HTTPS origin and the agent, deployment, and version UUIDs.")
+            log.error("Sia disabled. Check the trigger URL, signing secret, callback key, and header configuration.")
             classifier = None
         guard = Guard(session, rules, TV_IP, history_path=HISTORY_FILE, classifier=classifier)
         runner = web.AppRunner(make_app(guard), access_log=None)

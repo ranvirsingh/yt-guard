@@ -20,7 +20,7 @@ kubectl -n yt-guard create configmap yt-guard-env \
   --from-literal=SIA_SIGNATURE_HEADER="${SIA_SIGNATURE_HEADER:-}" \
   --from-literal=SIA_SIGNATURE_PREFIX="${SIA_SIGNATURE_PREFIX-sha256=}" \
   --from-literal=SIA_DELIVERY_ID_HEADER="${SIA_DELIVERY_ID_HEADER:-}" \
-  --from-literal=SIA_CALLBACK_KEY_HEADER="${SIA_CALLBACK_KEY_HEADER:-}" \
+  --from-literal=SIA_TIMESTAMP_HEADER="${SIA_TIMESTAMP_HEADER:-}" \
   --dry-run=client -o yaml | kubectl apply -f -
 kubectl -n yt-guard create configmap yt-guard-script --from-file=yt_guard.py --from-file=webhooks.py --from-file=ui.html \
   --dry-run=client -o yaml | kubectl apply -f -

@@ -1,56 +1,37 @@
+import hmac
 import secrets
 import unittest
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import aiohttp
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 
-from webhooks import AuthenticatedCallbackReceiver, SignedWebhookClient
-
-
-class CallbackReceiverTests(unittest.IsolatedAsyncioTestCase):
-    async def asyncSetUp(self):
-        self.key = secrets.token_hex(32)
-        self.headers = {"X-Callback-Key": self.key, "Content-Type": "application/json"}
-        receiver = AuthenticatedCallbackReceiver(self.key, max_body_size=32)
-
-        async def callback(request):
-            return web.json_response(await receiver.read_json(request))
-
-        app = web.Application()
-        app.router.add_post("/callback", callback)
-        self.server = await self.enterAsyncContext(TestServer(app))
-        self.session = await self.enterAsyncContext(aiohttp.ClientSession())
-
-    def post(self, body, headers):
-        return self.session.post(self.server.make_url("/callback"), data=body, headers=headers)
-
-    async def test_accepts_valid_key_and_json(self):
-        async with self.post(b'{"value":1}', self.headers) as response:
-            self.assertEqual(response.status, 200)
-            self.assertEqual(await response.json(), {"value": 1})
-
-    async def test_rejects_missing_wrong_or_duplicate_key(self):
-        for credentials in ([], [("X-Callback-Key", secrets.token_hex(32))],
-                            [("X-Callback-Key", self.key)] * 2):
-            headers = [("Content-Type", "application/json"), *credentials]
-            async with self.post(b"{}", headers) as response:
-                self.assertEqual(response.status, 401)
-
-    async def test_rejects_oversize_content_length(self):
-        async with self.post(b" " * 33, self.headers) as response:
-            self.assertEqual(response.status, 413)
-
-    async def test_rejects_oversize_chunked_body(self):
-        async def chunks():
-            yield b" " * 16
-            yield b" " * 17
-
-        async with self.post(chunks(), self.headers) as response:
-            self.assertEqual(response.status, 413)
+from webhooks import SignedWebhookClient
 
 
 class SignedWebhookClientTests(unittest.IsolatedAsyncioTestCase):
+    async def test_signs_result_method_path_and_integer_timestamp(self):
+        session = MagicMock()
+        response = session.get.return_value.__aenter__.return_value
+        response.status = 200
+        response.json = AsyncMock(return_value={"deliveryId": "example-delivery", "state": "pending"})
+        secret = secrets.token_hex(32)
+        client = SignedWebhookClient(session, "https://sia.example.com/api/triggers/example-trigger", secret,
+                                     signature_header="X-Example-Signature", signature_prefix="example=")
+        with patch("webhooks.time.time", return_value=1700000000.75):
+            self.assertEqual(await client.read_result("example-delivery"), ("pending", None))
+        message = b"GET\n/api/triggers/example-trigger/deliveries/example-delivery\n1700000000"
+        signature = hmac.new(secret.encode(), message, "sha256").hexdigest()
+        session.get.assert_called_once()
+        url, = session.get.call_args.args
+        self.assertEqual(str(url), "https://sia.example.com/api/triggers/example-trigger/deliveries/example-delivery")
+        self.assertEqual(session.get.call_args.kwargs["headers"], {
+            "X-Example-Signature": "example=" + signature,
+            "X-Sia-Timestamp": "1700000000",
+        })
+        self.assertFalse(session.get.call_args.kwargs["allow_redirects"])
+
     async def test_refuses_redirects(self):
         async def redirect(_):
             raise web.HTTPTemporaryRedirect("/redirect-target")

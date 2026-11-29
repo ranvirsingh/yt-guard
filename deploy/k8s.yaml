@@ -81,9 +81,6 @@ spec:
             - name: SIA_TRIGGER_SIGNING_SECRET
               valueFrom:
                 secretKeyRef: {name: yt-guard-webhooks, key: trigger-signing-secret, optional: true}
-            - name: SIA_CALLBACK_KEY
-              valueFrom:
-                secretKeyRef: {name: yt-guard-webhooks, key: callback-key, optional: true}
           ports: [{name: http, containerPort: 8080}]
           readinessProbe:
             httpGet: {path: /healthz, port: http}

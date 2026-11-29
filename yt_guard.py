@@ -35,7 +35,7 @@ from pyytlounge.dial import get_screen_id_from_dial
 from pyytlounge.exceptions import NotSupportedException
 from pyytlounge.models import DpadCommand
 
-from webhooks import AuthenticatedCallbackReceiver, SignedWebhookClient
+from webhooks import SignedWebhookClient
 
 HERE = Path(__file__).parent
 AUTH = Path(os.environ.get("AUTH_FILE", HERE / "auth.json"))
@@ -55,6 +55,7 @@ LIVENESS_TIMEOUT = 60.0
 DEFAULT_KIDS_GRACE = 30
 MAX_KIDS_GRACE = 600
 SIA_TIMEOUT = 30
+SIA_POLL_INTERVAL = 2
 SIA_RETRY_INTERVAL = 60
 SIA_MATCH = "Sia classification"
 KINDS = ("keywords", "channels", "videos")
@@ -163,12 +164,10 @@ class Rules:
 # ---------------------------------------------------------------- Sia
 
 class SiaClassifier:
-    def __init__(self, client: SignedWebhookClient, receiver: AuthenticatedCallbackReceiver):
+    def __init__(self, client: SignedWebhookClient):
         self.client = client
-        self.receiver = receiver
         # A Sia trigger is bound to one deployment revision and version.
         self.trigger_key = sha256(client.url.encode("utf-8")).hexdigest()
-        self.pending: dict[str, asyncio.Future] = {}
 
     @classmethod
     def from_env(cls, session):
@@ -180,49 +179,30 @@ class SiaClassifier:
             signature_header=os.environ.get("SIA_SIGNATURE_HEADER") or "X-YT-Guard-Signature",
             delivery_id_header=os.environ.get("SIA_DELIVERY_ID_HEADER") or "X-YT-Guard-Delivery",
             signature_prefix=os.environ.get("SIA_SIGNATURE_PREFIX", "sha256="),
+            timestamp_header=os.environ.get("SIA_TIMESTAMP_HEADER") or "X-Sia-Timestamp",
         )
-        receiver = AuthenticatedCallbackReceiver(
-            os.environ.get("SIA_CALLBACK_KEY", ""),
-            key_header=os.environ.get("SIA_CALLBACK_KEY_HEADER") or "X-Callback-Key",
-        )
-        return cls(client, receiver)
+        return cls(client)
 
     async def classify(self, video_id, info):
         delivery_id = secrets.token_hex(16)
-        result = asyncio.get_running_loop().create_future()
-        # The callback can arrive before the trigger returns its response.
-        self.pending[delivery_id] = result
-        try:
-            try:
-                await self.client.post(delivery_id, {
-                    "delivery_id": delivery_id,
-                    "video": {"video_id": video_id, "title": info["title"], "channel": info["channel"]},
-                })
-            except (aiohttp.ClientError, TimeoutError, ValueError):
-                # A verified callback can complete the request even if the trigger response is lost.
-                if not result.done():
-                    raise
-            return await result
-        finally:
-            self.pending.pop(delivery_id)
+        await self.client.post(delivery_id, {
+            "delivery_id": delivery_id,
+            "video": {"video_id": video_id, "title": info["title"], "channel": info["channel"]},
+        })
+        while True:
+            state, output = await self.client.read_result(delivery_id)
+            if state == "failed":
+                raise ValueError("The classification delivery failed.")
+            if state == "succeeded":
+                break
+            await asyncio.sleep(SIA_POLL_INTERVAL)
 
-    async def receive_callback(self, request: web.Request) -> web.Response:
-        payload = await self.receiver.read_json(request)
-        delivery_id = payload.get("delivery_id")
-        verdict, reason = payload.get("verdict"), payload.get("reason")
-        if (payload.keys() != {"delivery_id", "verdict", "reason"}
-                or not isinstance(delivery_id, str) or not re.fullmatch(r"[0-9a-f]{32}", delivery_id)
-                or verdict not in ("allow", "block", "review")
+        verdict, reason = output.get("verdict"), output.get("reason")
+        if (verdict not in ("allow", "block", "review")
                 or not isinstance(reason, str) or not reason.strip() or len(reason) > 500
                 or re.search(r"[\x00\ud800-\udfff]", reason)):
-            raise web.HTTPBadRequest()
-        result = self.pending.get(delivery_id)
-        if result is None:
-            raise web.HTTPNotFound()
-        if result.done():
-            raise web.HTTPConflict()
-        result.set_result({"verdict": verdict, "reason": reason})
-        return web.Response(status=204)
+            raise ValueError("Invalid classification output.")
+        return {"verdict": verdict, "reason": reason}
 
 
 # ---------------------------------------------------------------- TV
@@ -1162,8 +1142,6 @@ def make_app(guard: Guard) -> web.Application:
 
     app = web.Application()
     app.add_routes([web.get("/", index), web.get("/api/status", status), web.post("/add", add), web.post("/remove", remove), web.post("/pause", pause), web.post("/settings/kids", kids_settings), web.get("/healthz", healthz), web.get("/livez", livez)])
-    if guard.classifier is not None:
-        app.router.add_post("/api/classification/callback", guard.classifier.receive_callback)
     return app
 
 
@@ -1176,7 +1154,7 @@ async def run():
         try:
             classifier = SiaClassifier.from_env(session)
         except ValueError:
-            log.error("Sia disabled. Check the trigger URL, signing secret, callback key, and header configuration.")
+            log.error("Sia disabled. Check the trigger URL, signing secret, and header configuration.")
             classifier = None
         guard = Guard(session, rules, TV_IP, history_path=HISTORY_FILE, classifier=classifier)
         runner = web.AppRunner(make_app(guard), access_log=None)

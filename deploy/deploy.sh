@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Deploy or update yt-guard. Re-run after editing yt_guard.py, k8s.yaml or deploy/.env.
+# Deploy or update yt-guard. Re-run after editing the app, k8s.yaml or deploy/.env.
 # Settings come from deploy/.env (not committed); see deploy/env.example.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -16,12 +16,13 @@ kubectl -n yt-guard create configmap yt-guard-env \
   --from-literal=LOG_LEVEL="${LOG_LEVEL:-INFO}" \
   --from-literal=DISCOVERY_CIDR="${DISCOVERY_CIDR:-}" \
   --from-literal=DISCOVERY_INTERVAL="${DISCOVERY_INTERVAL:-60}" \
-  --from-literal=SIA_URL="${SIA_URL:-}" \
-  --from-literal=SIA_AGENT_ID="${SIA_AGENT_ID:-}" \
-  --from-literal=SIA_DEPLOYMENT_ID="${SIA_DEPLOYMENT_ID:-}" \
-  --from-literal=SIA_VERSION_ID="${SIA_VERSION_ID:-}" \
+  --from-literal=SIA_TRIGGER_URL="${SIA_TRIGGER_URL:-}" \
+  --from-literal=SIA_SIGNATURE_HEADER="${SIA_SIGNATURE_HEADER:-}" \
+  --from-literal=SIA_SIGNATURE_PREFIX="${SIA_SIGNATURE_PREFIX-sha256=}" \
+  --from-literal=SIA_DELIVERY_ID_HEADER="${SIA_DELIVERY_ID_HEADER:-}" \
+  --from-literal=SIA_CALLBACK_KEY_HEADER="${SIA_CALLBACK_KEY_HEADER:-}" \
   --dry-run=client -o yaml | kubectl apply -f -
-kubectl -n yt-guard create configmap yt-guard-script --from-file=yt_guard.py --from-file=ui.html \
+kubectl -n yt-guard create configmap yt-guard-script --from-file=yt_guard.py --from-file=webhooks.py --from-file=ui.html \
   --dry-run=client -o yaml | kubectl apply -f -
 kubectl -n yt-guard rollout restart deploy/yt-guard
 kubectl -n yt-guard rollout status deploy/yt-guard --timeout=180s

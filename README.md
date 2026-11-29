@@ -39,7 +39,7 @@ custom overlay over the native YouTube app on the TV.
 ## Run locally
 
 ```bash
-TV_IP=192.168.1.50 uv run yt_guard.py   # guard + UI on http://localhost:8080
+TV_IP=192.0.2.50 uv run yt_guard.py   # replace with the TV address
 ```
 
 Environment: `TV_IP` (required initial address and default subnet hint), `UI_PORT`,
@@ -49,31 +49,53 @@ and `LOG_LEVEL`. `DISCOVERY_CIDR` optionally overrides the discovery network and
 contain at most 256 addresses; `DISCOVERY_INTERVAL` controls retry throttling in seconds
 (default: `60`).
 
-## Sia classification
+## Optional Sia classification
 
-Set `SIA_URL` to the HTTPS origin of your Sia instance. Set `SIA_AGENT_ID`,
-`SIA_DEPLOYMENT_ID`, and `SIA_VERSION_ID` from the same deployment.
-For a local run, set `SIA_API_TOKEN` to a token with `operator:decide` and
-`operator:read` scopes. For Kubernetes, store the token in the `token` key of
-the `yt-guard-sia` Secret in the `yt-guard` namespace.
+YT Guard can start a Sia workflow with a signed event. The workflow sends the verdict to a callback, an HTTP endpoint that receives the result. Leave `SIA_TRIGGER_URL` empty to use local rules alone.
 
-The agent must accept one object input named `video`. Its fields are
-`video_id`, `title`, and `channel`. The agent must return a JSON object with
-`verdict` (`allow`, `block`, or `review`) and a `reason` of 1 to 500 characters.
+### Sia setup
 
-YT Guard sends a video to Sia when the title and channel are available and
-the video passes local rules. It starts requests when blocking is active and
-the app is included. It waits up to 30 seconds for a successful run.
-If Sia fails, YT Guard continues to apply local rules and can retry after 60 seconds.
+1. Declare required workflow inputs `video` (object) and `delivery_id` (string).
+2. Bind `inputs.video` to the classifier Agent's `video` input. The object contains `video_id`, `title`, and `channel`. The Agent returns `verdict` and `reason` as required strings. Use `allow`, `block`, or `review` for the verdict. Use 1 to 500 characters for the reason.
+3. Set the HTTP connection origin to `https://yt-guard.example.com`. Set its route to `/api/classification/callback` with an empty query-key list. Set the credential transport to `api-key-header` and the header name to `x-callback-api-key`. Store a dedicated random callback key in the connection.
+4. Save this owner-approved HTTP write policy as `post_verdict`.
 
-The dashboard shows the Sia verdict and reason for the current video and in
-Recent Videos. Recent Videos shows the playback action separately.
-Only a Sia `block` verdict can trigger a playback action. YT Guard applies
-the current pause setting and Kids grace period before it acts.
+   ```json
+   {
+     "enabled": true,
+     "method": "POST",
+     "routeTemplate": "/api/classification/callback",
+     "bindings": {
+       "delivery_id": {"type": "string", "minLength": 32, "maxLength": 32},
+       "verdict": {"type": "string", "maxLength": 6, "enum": ["allow", "block", "review"]},
+       "reason": {"type": "string", "minLength": 1, "maxLength": 500}
+     },
+     "bodyTemplate": {
+       "delivery_id": {"$bind": "delivery_id"},
+       "verdict": {"$bind": "verdict"},
+       "reason": {"$bind": "reason"}
+     }
+   }
+   ```
+
+5. Name the Agent step `classify`. Add the fixed tool `http_write_post_verdict` as the next step. Bind its `delivery_id` directly from `inputs.delivery_id`. Bind `verdict` from `steps.classify.output.verdict`. Bind `reason` from `steps.classify.output.reason`. The Agent only supplies the verdict and reason.
+6. Publish and deploy the workflow. Set the same HTTP connection and write policy on the workflow deployment. Bind the connection to the workflow deployment. Grant `http_write_post_verdict` as a mutation.
+7. Create an inbound trigger on the workflow deployment. Use `hmac-sha256` over the raw request body. Set the signature header to `X-YT-Guard-Signature` and its prefix to `sha256=`. Set the delivery ID header to `X-YT-Guard-Delivery`. Map `/video` to `video` and `/delivery_id` to `delivery_id`.
+
+### YT Guard setup
+
+1. Append the path from the trigger to your Sia HTTPS origin. Set `SIA_TRIGGER_URL` to that URL. Set `SIA_TRIGGER_SIGNING_SECRET` to the signing secret from Sia. Set `SIA_CALLBACK_KEY` to the key in the HTTP connection.
+2. Set `SIA_CALLBACK_KEY_HEADER=x-callback-api-key` to match the Sia connection. The receiver defaults to `X-Callback-Key`. Sia requires a lowercase API key header name that ends in `api-key`.
+3. For Kubernetes, put the URL and header settings in `deploy/.env`. Store the secrets in `yt-guard-webhooks` under `trigger-signing-secret` and `callback-key`. Run `bash deploy/deploy.sh`.
+4. Expose only the callback path on a public HTTPS endpoint that Sia can reach. Keep the dashboard on the local network. Limit the callback request body to 8 KiB at the HTTPS proxy.
+
+Set `SIA_SIGNATURE_HEADER`, `SIA_SIGNATURE_PREFIX`, or `SIA_DELIVERY_ID_HEADER` if the trigger uses different values. Update `SIA_TRIGGER_URL` when you create a trigger for a new workflow version.
+
+The callback accepts one verdict per pending delivery. YT Guard waits up to 30 seconds for classification. If classification fails, local rules still apply and YT Guard can retry after 60 seconds. Only a `block` verdict can trigger a playback action. The current pause setting and Kids grace period still apply.
 
 ## Deploy to Kubernetes
 
-Runs on any cluster node on the same LAN as the TV (built for a single-node Talos box).
+Run YT Guard on a cluster node on the same LAN as the TV.
 
 ```bash
 cp deploy/env.example deploy/.env   # set TV_IP and KUBECONFIG

@@ -1,5 +1,7 @@
 import asyncio
+import hmac
 import json
+import secrets
 import tempfile
 import unittest
 from pathlib import Path
@@ -14,79 +16,128 @@ from yt_guard import Guard, Rules, SiaClassifier, State, make_app, render_now, r
 
 VIDEO = "abcdefghijk"
 NEXT_VIDEO = "zyxwvutsrqp"
-RUN_ID = "018f1234-5678-7abc-8def-0123456789ab"
-VERSION = "018f1234-5678-7abc-8def-0123456789ac"
+TRIGGER_PATH = "/api/triggers/example-trigger"
+TRIGGER_URL = "https://sia.example.com" + TRIGGER_PATH
+CALLBACK_PATH = "/api/classification/callback"
 INFO = {"title": "A video", "channel": "A channel", "handle": "a-channel"}
 
 
+def make_classifier(session=None, **settings):
+    config = {
+        "SIA_TRIGGER_URL": TRIGGER_URL,
+        "SIA_TRIGGER_SIGNING_SECRET": secrets.token_hex(32),
+        "SIA_CALLBACK_KEY": secrets.token_hex(32),
+        **settings,
+    }
+    with patch.dict("os.environ", config, clear=True):
+        return SiaClassifier.from_env(session)
+
+
 class SiaTests(unittest.IsolatedAsyncioTestCase):
-    async def test_polls_until_verified_success(self):
+    async def test_signed_event_and_callback_before_trigger_response(self):
         calls = []
         reason = "The title is ambiguous."
+        verdict = {"verdict": "review", "reason": reason}
+        signing_secret, callback_key = secrets.token_hex(32), secrets.token_hex(32)
 
-        async def start(request):
-            calls.append((request.headers.get("Authorization"), await request.json()))
-            return web.json_response({"runId": RUN_ID, "versionId": VERSION}, status=201)
+        async def trigger(request):
+            self.assertIsNone(request.headers.get("Authorization"))
+            body = await request.read()
+            delivery_id = request.headers["X-YT-Guard-Delivery"]
+            signature = request.headers["X-YT-Guard-Signature"]
+            self.assertEqual(signature, "sha256=" + hmac.new(signing_secret.encode(), body, "sha256").hexdigest())
+            self.assertEqual(json.loads(body), {
+                "delivery_id": delivery_id,
+                "video": {"video_id": VIDEO, "title": INFO["title"], "channel": INFO["channel"]},
+            })
+            calls.append((delivery_id, body, signature))
+            if len(calls) == 1:
+                return web.Response(status=503)
 
-        async def poll(request):
-            calls.append((request.headers.get("Authorization"), None))
-            run = {"id": RUN_ID, "versionId": VERSION, "state": "awaiting_verification"}
-            if len(calls) == 3:
-                run.update(state="succeeded", output={
-                    "completed": True, "text": json.dumps({"verdict": "review", "reason": reason}),
-                })
-            return web.json_response(run)
+            async def callback(body, key=callback_key):
+                async with session.post(dashboard.make_url(CALLBACK_PATH), json=body,
+                                        headers={"x-callback-api-key": key}) as response:
+                    return response.status
+
+            payload = {"delivery_id": delivery_id, **verdict}
+            self.assertEqual(await callback({**payload, "delivery_id": secrets.token_hex(16)}), 404)
+            self.assertEqual(await callback(payload, key=secrets.token_hex(32)), 401)
+            self.assertEqual(await callback({**payload, "verdict": "other"}), 400)
+            self.assertEqual(await callback(payload), 204)
+            self.assertEqual(await callback({**payload, "verdict": "block"}), 409)
+            return web.json_response({"runId": "example-run", "versionId": "example-version"}, status=202)
 
         service = web.Application()
-        service.router.add_post(f"/api/agents/{RUN_ID}/deployments/{RUN_ID}/runs", start)
-        service.router.add_get(f"/api/runs/{RUN_ID}", poll)
+        service.router.add_post(TRIGGER_PATH, trigger)
         with tempfile.TemporaryDirectory() as folder:
             async with TestServer(service) as server, aiohttp.ClientSession() as session:
-                classifier = SiaClassifier(session, "https://sia.example", RUN_ID, RUN_ID, VERSION, "test-token")
-                classifier.origin = str(server.make_url("/")).rstrip("/")  # Loopback test server uses HTTP.
+                classifier = make_classifier(session, SIA_TRIGGER_SIGNING_SECRET=signing_secret,
+                                             SIA_CALLBACK_KEY=callback_key,
+                                             SIA_CALLBACK_KEY_HEADER="x-callback-api-key")
+                classifier.client.url = str(server.make_url(TRIGGER_PATH))
                 guard = Guard(session, Rules(Path(folder) / "rules.json"), classifier=classifier)
                 guard.info[VIDEO] = INFO
                 guard.connected_since = 1
                 guard.video_id = VIDEO
-                self.assertIsNone(await guard.check(VIDEO))
-                await guard.classification_tasks[VIDEO]
                 async with TestServer(make_app(guard)) as dashboard:
+                    self.assertIsNone(await guard.check(VIDEO))
+                    await guard.classification_tasks[VIDEO]
                     async with session.get(dashboard.make_url("/api/status")) as response:
                         snapshot = await response.json()
+                    async with session.post(dashboard.make_url(CALLBACK_PATH),
+                                            headers={"x-callback-api-key": callback_key},
+                                            json={"delivery_id": calls[0][0], **verdict}) as response:
+                        self.assertEqual(response.status, 404)
 
-        self.assertEqual([auth for auth, _ in calls], ["Bearer test-token"] * 3)
-        body = calls[0][1]
-        self.assertEqual(SiaClassifier.uuid7(body["requestId"]).version, 7)
-        self.assertEqual(body["expectedVersionId"], VERSION)
-        self.assertEqual(body["inputs"], {"video": {"video_id": VIDEO, "title": INFO["title"], "channel": INFO["channel"]}})
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0], calls[1])
         for section in ("now_html", "recent_html"):
             self.assertIn(f"Sia · Needs review · {reason}", snapshot[section])
 
-    async def test_rejects_unverified_run(self):
-        classifier = SiaClassifier(None, "https://sia.example", RUN_ID, RUN_ID, VERSION, "test-token")
-        classifier.request = AsyncMock(side_effect=[
-            {"runId": RUN_ID, "versionId": VERSION}, {"id": RUN_ID, "versionId": VERSION, "state": "operator_accepted"},
-        ])
-        with self.assertRaisesRegex(ValueError, "did not succeed"):
-            await classifier.classify(VIDEO, INFO)
+    async def test_disabled_classifier_has_no_callback_route(self):
+        with patch.dict("os.environ", {}, clear=True):
+            self.assertIsNone(SiaClassifier.from_env(None))
+        with tempfile.TemporaryDirectory() as folder:
+            guard = Guard(None, Rules(Path(folder) / "rules.json"))
+            async with TestServer(make_app(guard)) as server, aiohttp.ClientSession() as session:
+                async with session.post(server.make_url(CALLBACK_PATH), json={}) as response:
+                    self.assertEqual(response.status, 404)
 
-    async def test_classifier_failure_leaves_local_rules_in_control(self):
+    async def test_missing_callback_leaves_local_rules_in_control(self):
         with tempfile.TemporaryDirectory() as folder:
             rules = Rules(Path(folder) / "rules.json")
-            classifier = SiaClassifier(None, "https://sia.example", RUN_ID, RUN_ID, VERSION, "test-token")
-            classifier.classify = AsyncMock(side_effect=TimeoutError)
+            callback_key = secrets.token_hex(32)
+            classifier = make_classifier(SIA_CALLBACK_KEY=callback_key)
+            classifier.client.post = AsyncMock()
             guard = Guard(None, rules, classifier=classifier)
             guard.info[VIDEO] = INFO
-            self.assertIsNone(await guard.check(VIDEO))
-            await guard.classification_tasks[VIDEO]
-            self.assertIn("Classification unavailable", render_recent(guard))
-            self.assertIsNone(await guard.check(VIDEO))
-            classifier.classify.assert_awaited_once()
-            classifier.classify.side_effect = None
-            classifier.classify.return_value = {"verdict": "allow", "reason": "Recovered."}
-            with patch("yt_guard.monotonic", return_value=guard.classification_retry_at[VIDEO] + 1):
+            with patch("yt_guard.SIA_TIMEOUT", 0.02):
                 self.assertIsNone(await guard.check(VIDEO))
                 await guard.classification_tasks[VIDEO]
+            classifier.client.post.assert_awaited_once()
+            expired_id = classifier.client.post.await_args.args[0]
+            self.assertEqual(classifier.pending, {})
+            self.assertIn("Classification unavailable", render_recent(guard))
+            self.assertIsNone(await guard.check(VIDEO))
+            self.assertEqual(guard.classification_tasks, {})
+            classifier.client.post.assert_awaited_once()
+
+            async def respond(delivery_id, event):
+                self.assertNotEqual(delivery_id, expired_id)
+                self.assertEqual(delivery_id, event["delivery_id"])
+                for candidate, expected in ((expired_id, 404), (delivery_id, 204)):
+                    async with session.post(server.make_url(CALLBACK_PATH),
+                                            headers={"X-Callback-Key": callback_key},
+                                            json={"delivery_id": candidate, "verdict": "allow", "reason": "Recovered."}) as response:
+                        self.assertEqual(response.status, expected)
+                raise TimeoutError
+
+            # A new classification gets a fresh ID, so the expired callback cannot satisfy it.
+            classifier.client.post.side_effect = respond
+            async with TestServer(make_app(guard)) as server, aiohttp.ClientSession() as session:
+                with patch("yt_guard.monotonic", return_value=guard.classification_retry_at[VIDEO] + 1):
+                    self.assertIsNone(await guard.check(VIDEO))
+                    await guard.classification_tasks[VIDEO]
             self.assertIn("Sia · Allow · Recovered.", render_recent(guard))
             rules.add("videos", VIDEO)
             self.assertEqual(await guard.check(VIDEO), "video")
@@ -94,7 +145,7 @@ class SiaTests(unittest.IsolatedAsyncioTestCase):
     async def test_late_verdict_updates_history_and_only_blocks_matching_video(self):
         with tempfile.TemporaryDirectory() as folder:
             rules = Rules(Path(folder) / "rules.json")
-            classifier = SiaClassifier(None, "https://sia.example", RUN_ID, RUN_ID, VERSION, "test-token")
+            classifier = make_classifier()
             finished = asyncio.Event()
 
             async def classify(video_id, _info):
@@ -133,7 +184,7 @@ class SiaTests(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as folder:
             rules = Rules(Path(folder) / "rules.json")
             rules.include_kids(True, grace_seconds=30)
-            classifier = SiaClassifier(None, "https://sia.example", RUN_ID, RUN_ID, VERSION, "test-token")
+            classifier = make_classifier()
             classifier.classify = AsyncMock(return_value={"verdict": "block", "reason": "Policy match."})
             guard = Guard(None, rules, classifier=classifier)
             guard.info[VIDEO] = INFO
